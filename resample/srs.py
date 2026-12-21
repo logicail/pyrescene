@@ -247,7 +247,10 @@ def main(argv=None, no_exit=False):
 				# check if we already have the type of the first argument
 				ftype_arg0 = ftype if not ftype_arg0 else ftype_arg0
 				if (ftype == FileType.Unknown and
-					ftype_arg0 != FileType.STREAM):
+					ftype_arg0 != FileType.STREAM and
+					not (ftype_arg0 == FileType.MKV and
+					     resample.is_transport_stream_container(
+					         ifile, file_type_info(ifile).archived_file))):
 					msg = ("Could not locate MKV, AVI, MP4, WMV, "
 					       "FLAC or MP3 data "
 					       "in file: %s\n" % os.path.basename(ifile))
@@ -420,7 +423,14 @@ def main(argv=None, no_exit=False):
 			movie_type = main_file_info.file_type
 			if movie_type == FileType.Unknown:
 				movie_type = FileType.STREAM
-			movi = resample.sample_class_factory(movie_type)
+			if (sample.file_type == FileType.MKV and
+			    movie_type != FileType.MKV and
+			    resample.is_transport_stream_container(
+			        movie, main_file_info.archived_file)):
+				# MKV sample remuxed from a Blu-ray disc image or .m2ts
+				movi = resample.TransportStreamMain()
+			else:
+				movi = resample.sample_class_factory(movie_type)
 			movi.archived_file_name = main_file_info.archived_file
 			movi.cut_data = sample.cut_data
 

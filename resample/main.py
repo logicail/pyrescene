@@ -65,6 +65,8 @@ from resample.mp3 import Mp3Reader
 from resample.mp3 import decode_id3_size
 from resample.stream import StreamReader
 from resample.m2ts import M2tsReader, M2tsReadMode
+from resample import bluray
+from resample.bluray import is_transport_stream_container
 
 logger = logging.getLogger(__name__)
 if not _DEBUG:
@@ -151,8 +153,10 @@ def file_type_info(ifile):
 			for archf in rr.list_files():
 				# use the first file with a supported file extension
 				# (skipping .srt and other encountered files)
-				extension = FileType.VideoExtensions + FileType.AudioExtensions
-				if archf.endswith(extension):
+				# .iso: disc images of COMPLETE.BLURAY releases
+				extension = (FileType.VideoExtensions +
+				             FileType.AudioExtensions + (".iso",))
+				if archf.lower().endswith(extension):
 					archived_file_name = archf  # first useful file
 					break
 				first_file = False
@@ -716,6 +720,27 @@ class M2tsReSample(ReSample):
 		return m2ts_extract_sample_streams(self, *args, **kwargs)
 	def rebuild_sample(self, *args, **kwargs):
 		return m2ts_rebuild_sample(self, *args, **kwargs)
+
+class TransportStreamMain(ReSample):
+	"""Main movie file for MKV samples that were remuxed from a transport
+	stream: a Blu-ray disc image or .m2ts file. Only used to locate and
+	extract the track data; the sample class rebuilds the sample."""
+	file_type = FileType.MKV
+
+	def __init__(self):
+		super(TransportStreamMain, self).__init__()
+		self.extracted = False
+
+	def find_sample_streams(self, tracks, main_file):
+		tracks = bluray.extract_tracks(tracks, main_file,
+		                               self.archived_file_name)
+		self.extracted = True
+		return tracks
+
+	def extract_sample_streams(self, tracks, main_file):
+		if not self.extracted:
+			tracks = self.find_sample_streams(tracks, main_file)
+		return tracks, {}
 
 def avi_load_srs(self, infile):
 	tracks = {}
