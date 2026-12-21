@@ -77,7 +77,9 @@ class StreamReader(object):
 			marker = self._stream.read(4)
 			if pos == 0 and marker not in (STREAM_MARKER, M2TS_MARKER):
 				raise InvalidDataException("Not a stream or m2ts SRS file!")
-			if marker not in (b"STRM", b"SRSF", b"SRST", b"M2TS", b"HDRS"):
+			# M2TP: packet structure of remuxed transport stream samples
+			if marker not in (b"STRM", b"SRSF", b"SRST", b"M2TS", b"HDRS",
+			                  b"M2TP"):
 				print("Unknown header block encountered")
 			else:
 				marker = marker.decode("ascii")

@@ -85,7 +85,9 @@ def setup_cli_parser():
 	creation.add_option("-c", "--check",
 				dest="check", metavar="FILE",
 				help="Check sample against given full MKV or AVI file to make "
-				"sure all tracks can be located before saving the .srs file.")
+				"sure all tracks can be located before saving the .srs file. "
+				"Required for remuxed .m2ts samples: pass the disc image, "
+				".m2ts or RAR set to store the data needed to rebuild them.")
 
 	display.add_option("-i", "--info", action="store_true", dest="info_only",
 			   help="Display sample info only. Does not create .srs file.")
@@ -120,7 +122,7 @@ def setup_cli_parser():
 
 	return parser
 
-def verify_main(sample, tracks, options, pexit):
+def verify_main(sample, tracks, options, pexit, sample_file=None):
 	main_file_info = file_type_info(options.check)
 	if main_file_info.file_type != sample.file_type:
 		# not checking STREAM formats against those that will fail
@@ -137,7 +139,14 @@ def verify_main(sample, tracks, options, pexit):
 				print(main_file_info.file_type)
 			return tracks  # don't do anything
 	sample.archived_file_name = main_file_info.archived_file
-	tracks = sample.find_sample_streams(tracks, options.check)
+	if (sample.file_type == FileType.STREAM and sample_file and
+	    resample.is_transport_stream_container(sample_file) and
+	    resample.is_transport_stream_container(
+	        options.check, main_file_info.archived_file)):
+		tracks = verify_transport_stream(sample, tracks, options, pexit,
+		                                 sample_file, main_file_info)
+	else:
+		tracks = sample.find_sample_streams(tracks, options.check)
 
 	for track in list(tracks.values()):
 		if ((track.signature_bytes and track.match_offset == 0 and
@@ -152,6 +161,51 @@ def verify_main(sample, tracks, options, pexit):
 			# main movie file has more tracks? or empty track?
 			tracks.pop(track.track_number)
 	print("Check Complete. All tracks located.")
+	return tracks
+
+def verify_transport_stream(sample, tracks, options, pexit, sample_file,
+                            main_file_info):
+	"""Transport stream sample and main file (disc image, .m2ts):
+	locate the sample ES in the main file, then check whether the sample
+	is a byte exact cut near there. Searching the whole main file for a
+	cut takes long and fails for remuxed samples."""
+	archived = main_file_info.archived_file
+	try:
+		remux = resample.m2ts_remux.RemuxData.create(
+			sample_file, options.check, archived)
+	except resample.m2ts_remux.RemuxError as err:
+		pexit(3, "\n%s Aborting.\n" % err, False)
+
+	track = tracks[1]
+	if remux.hint:
+		sample_size = os.path.getsize(sample_file)
+		offset = resample.m2ts_remux.find_cut(
+			options.check, archived, remux.hint, track.signature_bytes,
+			2 * sample_size + 0x4000000)
+		if offset != -1:
+			# a cut of the main file: classic STREAM SRS
+			track.check_bytes = track.signature_bytes
+			track.match_offset = offset
+			track.match_length = len(track.signature_bytes)
+			return tracks
+	else:
+		# nothing located: maybe not a transport stream cut
+		tracks = sample.find_sample_streams(tracks, options.check)
+		if tracks[1].match_offset != -1:
+			return tracks
+
+	# remuxed transport stream sample: not a cut of the main file
+	print("Sample is not a cut of the main file. "
+	      "Storing its packet structure...")
+	sample.remux = remux
+	changed = sum(p.changed_size for p in sample.remux.pids.values())
+	for p in sample.remux.pids.values():
+		print("PID {0:5d}: {1:>13} bytes, {2} changed bytes".format(
+			p.pid, sep(p.es_length), sep(p.changed_size)))
+	if changed > max(0x800000, os.path.getsize(sample_file) // 20):
+		pexit(3, "\nToo much of the sample is not in the main file "
+		         "(%s bytes). Aborting.\n" % sep(changed), False)
+	tracks[1].match_offset = 0
 	return tracks
 
 def find_best_educated_guesses(tracks, cut_data):
@@ -357,7 +411,8 @@ def main(argv=None, no_exit=False):
 			if options.check and not sample_is_rar:
 				print("Checking that sample exists "
 				      "in the specified full file...")
-				tracks = verify_main(sample, tracks, options, pexit)
+				tracks = verify_main(sample, tracks, options, pexit,
+				                     sample_file)
 
 			# ask the user for permission to replace an existing SRS file
 			if not can_overwrite(srs_name, options.always_yes):
@@ -405,6 +460,16 @@ def main(argv=None, no_exit=False):
 				print(track_fmt.format(
 					track.track_number, sep(track.data_length), offset, codec,
 					len(track.signature_bytes), width=width))
+				if getattr(sample, "remux", None):
+					print("Remuxed transport stream: {0} packets".format(
+						sep(sample.remux.packet_count)))
+					if sample.remux.hint:
+						print("  Main file position: {0} at {1}".format(
+							sample.remux.hint[0] or "start",
+							sep(sample.remux.hint[1])))
+					for p in sample.remux.pids.values():
+						print("  PID {0:5d}: {1:>14} bytes, {2} changed".format(
+							p.pid, sep(p.es_length), sep(p.changed_size)))
 				if is_music:
 					try:
 						print("Duration: {0} seconds".format(track.duration))
@@ -452,6 +517,18 @@ def main(argv=None, no_exit=False):
 			print("SRS Load Complete...          "
 			      "Elapsed Time: {0:.2f}s".format(total))
 
+			if getattr(sample, "remux", None):
+				# remuxed transport stream sample (M2TP block)
+				try:
+					sample.remux.extract(movie, main_file_info.archived_file)
+				except resample.m2ts_remux.RemuxError as err:
+					pexit(3, "\n%s Aborting.\n" % err, False)
+				t1 = time.time()
+				print("Track Extraction Complete...  "
+				      "Elapsed Time: {0:.2f}s".format(t1 - t0))
+				tracks = {}
+				attachments = {}
+
 			skip_location = True
 			for track in tracks.values():
 				if track.match_offset == 0:
@@ -460,7 +537,9 @@ def main(argv=None, no_exit=False):
 
 			# 2) Find the sample streams in the main movie file
 			# always do this search for music files
-			if (is_music or not skip_location or
+			if getattr(sample, "remux", None):
+				pass  # done above
+			elif (is_music or not skip_location or
 			    options.no_stored_match_offset or len(sample.cut_data)):
 				tracks = movi.find_sample_streams(tracks, movie)
 
@@ -481,11 +560,13 @@ def main(argv=None, no_exit=False):
 						pexit(3, msg, False)
 
 			# 3) Extract those sample streams to memory
-			tracks, attachments = movi.extract_sample_streams(tracks, movie)
-			t1 = time.time()
-			total = t1 - t0
-			print("Track Extraction Complete...  "
-			      "Elapsed Time: {0:.2f}s".format(total))
+			if not getattr(sample, "remux", None):
+				tracks, attachments = movi.extract_sample_streams(
+					tracks, movie)
+				t1 = time.time()
+				total = t1 - t0
+				print("Track Extraction Complete...  "
+				      "Elapsed Time: {0:.2f}s".format(total))
 
 			# 4) Check for failure
 			for track in tracks.values():

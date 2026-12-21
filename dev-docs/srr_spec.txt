@@ -815,6 +815,134 @@ The headers are similar to the MP3 SRS format.
 
 The signature block looks like follows: STRM\x08\x00\x00\x00
 
+M2TP block: remuxed transport stream samples
+--------------------------------------------
+
+Blu-ray samples (.m2ts) are often not a byte exact cut of the main file.
+The cutting tool rewrites the 4 byte arrival time stamps, the continuity
+counters, PES headers and the packet order, and can drop or patch video
+data around the cut. The elementary stream (ES) data of each PID is still
+(nearly) the same as in the main file. Such a sample cannot be found with
+the track signature.
+
+An M2TP block is then added after the SRSF and SRST blocks of a STREAM
+SRS file. The SRSF and SRST blocks stay as they always were, so older
+versions read the file and only fail to locate the signature, like before.
+(they show "Unknown header block encountered")
+It is only created when the SRS is made with the main file (-c) and the
+sample is not a cut of it.
+
+The block holds no ES data of the sample, only the signatures: changed
+data is stored as a patch XORed with main file data, worthless without
+the main file. When the data of a sample PID is not in the main file, no
+SRS is created.
+
+    [M2TP block
+        - BLOCK_TYPE "M2TP"                                 4 bytes
+        - BLOCK_SIZE (including these 8 header bytes)       4 bytes
+        - VERSION                                           1 byte
+        - COMPRESSION                                       1 byte
+        - PACKET_SIZE                                       2 bytes
+        - PACKET_COUNT                                      4 bytes
+        - HEADER_DATA_SIZE                                  4 bytes
+        - PAYLOAD (compressed)                       remaining bytes
+    ]
+
+  VERSION:
+    1. A reader must refuse versions it does not know.
+  COMPRESSION:
+    0: none, 1: zlib, 2: bzip2 (default)
+  PACKET_SIZE:
+    192 (M2TS: 4 byte TP_extra_header + 188 byte TS packet) or 188 (TS)
+  PACKET_COUNT:
+    Number of packets in the sample.
+  HEADER_DATA_SIZE:
+    Size of the HEADER_DATA in the uncompressed payload.
+
+  The uncompressed payload is the position hint, the PID table and
+  HEADER_DATA.
+
+    [Position hint
+        - HINT_SIZE: 0 when there is no hint                2 bytes
+        - when HINT_SIZE is not 0:
+            - TS_OFFSET                                     8 bytes
+            - TS_PATH (UTF-8)                HINT_SIZE - 8 bytes
+    ]
+
+  TS_PATH: the transport stream in the main file with the main ES parts,
+  e.g. /BDMV/STREAM/00002.m2ts in a disc image, or empty when the main
+  file is a transport stream itself. TS_OFFSET: an offset of a packet in
+  it, before the main ES parts. Rebuilding first searches that transport
+  stream from that packet on; when a PID is not found there, or its
+  MAIN_CRC32 does not match, the whole main file is searched like when
+  there is no hint. The ES in the transport stream is taken from the
+  first PES start of each PID after TS_OFFSET.
+
+    [PID table
+        - PID_COUNT                                         2 bytes
+        - PID_COUNT times:
+            - PID                                           2 bytes
+            - ES_SIZE: ES bytes of this PID in the sample   8 bytes
+            - MAIN_SIZE: size of the main file ES part      8 bytes
+            - MAIN_CRC32: CRC32 of that main file ES part   4 bytes
+            - SIG_OFFSET: SIGNATURE offset in that part     4 bytes
+            - SIG_SIZE                                      2 bytes
+            - SIGNATURE: bytes of the main ES part at
+              SIG_OFFSET                                    SIG_SIZE bytes
+            - OPS_SIZE                                      4 bytes
+            - OPS                                           OPS_SIZE bytes
+    ]
+
+  The ES of a PID is the payload of its TS packets, without the PES
+  headers, after its first PES start (payload_unit_start_indicator and
+  00 00 01). Packets of other PIDs (tables, PCR, null packets) are stored
+  completely in HEADER_DATA.
+
+  Main file ES part: MAIN_SIZE bytes of the ES of a PID in the main file,
+  starting SIG_OFFSET bytes before the SIGNATURE. The main file PID can
+  differ from the sample PID: all PIDs are searched. SIG_OFFSET is at most
+  32768: the start of a video ES part (parameter sets, SEI) can repeat at
+  every key frame, so a signature further in is used when needed. The
+  main file can be a disc image (UDF) with .m2ts files, an .m2ts/.ts file
+  or a RAR set of those.
+  When MAIN_CRC32 does not match, the next SIGNATURE match is tried.
+
+  OPS rebuilds the sample ES from the main file ES part (all numbers are
+  unsigned LEB128 varints):
+      - OP_COUNT
+      - OP_COUNT times:
+          - KIND: 0 copy, 1 patch
+          - OFFSET_DELTA: zigzag encoded. The main ES part offset of this
+            op is OFFSET_DELTA + the end of the previous op (0 at first).
+          - SIZE
+          - only for a patch: SIZE bytes
+      A copy outputs SIZE bytes of the main ES part at that offset. A
+      patch outputs them XORed with its bytes: for changed sample data
+      the main bytes at the same place (or next to it, for inserted data)
+      are used, so most patch bytes are 0.
+
+  HEADER_DATA has three columns of PACKET_COUNT entries:
+      - ES_LENGTH per packet (1 byte): the last ES_LENGTH bytes of the
+        packet come from the ES of its PID, in order.
+      - only when PACKET_SIZE is 192: per packet the arrival time stamp
+        (first 4 bytes, big endian) as a difference with the previous
+        one (modulo 2^32), little endian 4 bytes. The first one is
+        relative to 0.
+      - per packet the other PACKET_SIZE - ES_LENGTH bytes (from the TS
+        sync byte on). The continuity counter (low 4 bits of byte 3) is
+        stored XORed with the expected value: (previous counter of the
+        PID + 1) & 0xF, where a PID without previous packets uses 0.
+        No counter is changed in a packet without sync byte (damaged
+        sample). Its bytes after the leading zero bytes (at most
+        PACKET_SIZE - (PACKET_SIZE - 188) - 1) are ES data of the PID of
+        the previous packet with ES data, the zero bytes are its header.
+        Without such a packet, all its bytes are header bytes.
+
+  Rebuilding: write for each packet its header bytes, followed by
+  ES_LENGTH bytes of the rebuilt ES of its PID (for a packet without sync
+  byte: of the previous packet with ES data). The CRC32 must match the
+  SRSF block.
+
 
 XIII. In the news / links
 -------------------------
@@ -876,4 +1004,5 @@ XVI. Change log
 2010-08-08: one of the first revisions
 2013-02-01: OSO hash support
 2013-05-15: RAR end padding block
+2026-12-21: M2TP block for remuxed transport stream samples
 

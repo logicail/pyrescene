@@ -279,9 +279,33 @@ def _read_extents(stream, extents, chunk_size):
 			yield offset + done, data
 			done += len(data)
 
-def demux(stream, extents, packet_size, packets_per_chunk=32768):
+def logical_offset(extents, file_offset):
+	"""Offset in the transport stream of a position in the main file."""
+	done = 0
+	for offset, length in extents:
+		if offset <= file_offset < offset + length:
+			return done + file_offset - offset
+		done += length
+	raise ValueError("Position not in the transport stream")
+
+def extents_from(extents, start):
+	"""The extents of the transport stream from offset start on."""
+	result = []
+	for offset, length in extents:
+		if start >= length:
+			start -= length
+			continue
+		result.append((offset + start, length - start))
+		start = 0
+	return result
+
+DEMUX_PACKETS = 32768
+
+def demux(stream, extents, packet_size, packets_per_chunk=None):
 	"""Yields (file offset of chunk, {pid: elementary stream bytes})
 	with the PES payload of all PES carrying PIDs."""
+	if packets_per_chunk is None:
+		packets_per_chunk = DEMUX_PACKETS
 	sync = packet_size - 188
 	chunk_size = packet_size * packets_per_chunk
 	pes_pids = {}  # pid -> True (PES stream) or False (tables, ...)
@@ -380,6 +404,10 @@ class _TrackMatcher(object):
 		self.converter = None
 		self.written = 0
 		self.match_offset = 0
+		# number of signature matches to ignore (known false positives)
+		self.skip_matches = getattr(track, "skip_matches", 0)
+		# the data starts this many bytes before the signature (< TAIL_SIZE)
+		self.signature_offset = getattr(track, "signature_offset", 0)
 
 	def _anchor(self):
 		"""Part of the signature stored verbatim in the transport stream."""
@@ -426,9 +454,14 @@ class _TrackMatcher(object):
 	def _start_candidate(self, pid, buf, pos, chunk_offset):
 		self.match_offset = chunk_offset
 		if not self.nal_codec:
+			if pos < self.signature_offset:
+				return  # not enough data before it in this PID
+			if self.skip_matches:
+				self.skip_matches -= 1
+				return
 			self.pid = pid
 			self.matched = True
-			self._write(bytes(buf[pos:]))
+			self._write(bytes(buf[pos - self.signature_offset:]))
 			return
 		# start converting at a start code before the first NAL unit of
 		# the signature: emulation prevention guarantees that the first
@@ -466,13 +499,21 @@ class _TrackMatcher(object):
 		else:
 			self._check_candidate(data)
 
-def extract_tracks(tracks, main_file, archived_file_name=""):
+def extract_tracks(tracks, main_file, archived_file_name="", start=None):
 	"""Fills track.track_file of the tracks found in the transport streams
 	of main_file. Sets match_offset to the location of the first packets
-	in main_file. Returns the tracks."""
+	in main_file. Returns the tracks.
+	start: (transport stream path, offset in it) to only search the
+	transport stream from that packet on, or None for all of them."""
 	stream = open_main(main_file, archived_file_name)
 	try:
 		transport_streams = find_transport_streams(stream)
+		if start is not None:
+			path, offset = start
+			transport_streams = [
+				(name, size, extents_from(extents, offset))
+				for name, size, extents in transport_streams
+				if name == path and offset % size == 0]
 		matchers = [_TrackMatcher(t) for t in tracks.values()
 		            if t.signature_bytes and t.data_length]
 		count = 0

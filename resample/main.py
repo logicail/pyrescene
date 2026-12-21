@@ -67,6 +67,7 @@ from resample.stream import StreamReader
 from resample.m2ts import M2tsReader, M2tsReadMode
 from resample import bluray
 from resample.bluray import is_transport_stream_container
+from resample import m2ts_remux
 
 logger = logging.getLogger(__name__)
 if not _DEBUG:
@@ -691,6 +692,12 @@ class Mp3ReSample(ReSample):
 class StreamSample(ReSample):
 	file_type = FileType.STREAM
 
+	def __init__(self):
+		super(StreamSample, self).__init__()
+		# m2ts_remux.RemuxData for transport stream samples that are not
+		# a byte exact cut of the main file (M2TP block)
+		self.remux = None
+
 	def profile_sample(self, *args, **kwargs):
 		return stream_profile_sample(self, *args, **kwargs)
 	def create_srs(self, *args, **kwargs):
@@ -906,6 +913,8 @@ def stream_load_srs(self, infile):
 		elif block.type == "SRST":
 			track = TrackData(sr.read_contents())
 			tracks[track.track_number] = track
+		elif block.type == "M2TP":
+			self.remux = m2ts_remux.RemuxData.parse(sr.read_contents())
 	sr.close()
 	return srs_data, tracks
 
@@ -2131,6 +2140,10 @@ def stream_create_srs(self, tracks, sample_data, sample, srs, big_file):
 				track.flags |= TrackData.BIG_FILE
 			track_block = track.serialize_as_stream()
 			streamf.write(track_block)
+
+		# after the classic blocks: older versions ignore this block
+		if getattr(self, "remux", None):
+			streamf.write(self.remux.serialize())
 
 def m2ts_create_srs(self, tracks, sample_data, sample, srs, big_file):
 	with open(srs, "wb") as streamf:
@@ -3848,6 +3861,11 @@ def mp3_rebuild_sample(self, srs_data, tracks, attachments, srs, out_file):
 	return ofile
 
 def stream_rebuild_sample(self, srs_data, tracks, attachments, srs, out_file):
+	if getattr(self, "remux", None):
+		crc = self.remux.rebuild(out_file)
+		ofile = FileData(file_name=out_file)
+		ofile.crc32 = crc
+		return ofile
 	crc = 0  # Crc32.StartValue
 	with open(out_file, "wb") as stream:
 		track = tracks[1]
